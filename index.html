@@ -557,8 +557,67 @@ async function loadAll(){
     const p=await window.storage.get('coach_photos_v1'); if(p&&p.value) photos=JSON.parse(p.value);
   }catch(e){}
 }
-async function saveData(){ try{ if(window.storage) await window.storage.set('coach_data_v3', JSON.stringify(
-  {done:[...done],weights,photos,waist,water,sleep,progPhotos,exLog,settings})); }catch(e){} }
+function localBlob(){ return JSON.stringify({done:[...done],weights,photos,waist,water,sleep,progPhotos,exLog,settings}); }
+async function saveData(){ try{ if(window.storage) await window.storage.set('coach_data_v3', localBlob()); }catch(e){} cloudPush(); }
+
+/* ===== Synchronisation cloud (Firebase Realtime Database) ===== */
+let cloud={url:'',code:'',on:false}, cloudES=null, lastSyncStr='', cloudStatus='', cloudPushT=null;
+function loadCloudCfg(){ try{ const s=localStorage.getItem('coach_cloud_cfg'); if(s) cloud=Object.assign({url:'',code:'',on:false}, JSON.parse(s)); }catch(e){} }
+function saveCloudCfg(){ try{ localStorage.setItem('coach_cloud_cfg', JSON.stringify(cloud)); }catch(e){} }
+function cloudReady(){ return !!(cloud.on && cloud.url && cloud.code); }
+function cloudEndpoint(){ return cloud.url.trim().replace(/\/+$/,'') + '/coach/' + encodeURIComponent(cloud.code.trim()) + '.json'; }
+function nowHm(){ const d=new Date(); return d.getHours()+':'+String(d.getMinutes()).padStart(2,'0'); }
+function cloudSetStatus(s){ cloudStatus=s; const el=document.getElementById('cloudStatus'); if(el) el.textContent=s; }
+function applyState(o){ if(!o||typeof o!=='object') return;
+  done=new Set(o.done||[]); weights=o.weights||{}; photos=o.photos||{}; waist=o.waist||{};
+  water=o.water||{}; sleep=o.sleep||{}; progPhotos=o.progPhotos||[]; exLog=o.exLog||{};
+  settings=Object.assign({goal:null,rest:60}, o.settings||{}); }
+function cloudPush(){ if(!cloudReady()) return; if(cloudPushT) clearTimeout(cloudPushT); cloudPushT=setTimeout(cloudPushNow,400); }
+async function cloudPushNow(){ cloudPushT=null; if(!cloudReady()) return; const body=localBlob();
+  try{ const r=await fetch(cloudEndpoint(),{method:'PUT',body:body}); if(!r.ok) throw new Error('http'); lastSyncStr=body; cloudSetStatus('Synchronisé ✓ '+nowHm()); }
+  catch(e){ cloudSetStatus('Hors ligne — renvoi à la prochaine modif'); } }
+async function cloudPull(){ if(!cloudReady()) return false;
+  try{ const res=await fetch(cloudEndpoint()+'?t='+Date.now(),{cache:'no-store'}); if(!res.ok) throw new Error('http');
+    const txt=(await res.text()).trim();
+    if(txt===''||txt==='null'){ cloudSetStatus('Connecté ✓ (en attente de la 1ʳᵉ synchro)'); return false; }
+    if(txt===lastSyncStr) return false;
+    const o=JSON.parse(txt); lastSyncStr=txt; applyState(o);
+    try{ if(window.storage) await window.storage.set('coach_data_v3', localBlob()); }catch(e){}
+    cloudSetStatus('Synchronisé ✓ '+nowHm());
+    if(typeof view!=='undefined' && view) setView(view);
+    return true;
+  }catch(e){ cloudSetStatus('Connexion impossible — vérifie l\'URL et les règles Firebase'); return false; } }
+function cloudSubscribe(){ try{ if(cloudES){ cloudES.close(); cloudES=null; } }catch(e){}
+  if(!cloudReady()) return;
+  try{ cloudES=new EventSource(cloudEndpoint());
+    const onEv=function(){ cloudPull(); };
+    cloudES.addEventListener('put',onEv); cloudES.addEventListener('patch',onEv);
+    cloudES.onopen=function(){ cloudSetStatus('Synchro temps réel active ✓'); };
+    cloudES.onerror=function(){};
+  }catch(e){} }
+async function cloudConnect(){
+  cloud.url=(document.getElementById('cloudUrl').value||'').trim();
+  cloud.code=(document.getElementById('cloudCode').value||'').trim();
+  cloud.on=!!(cloud.url&&cloud.code); saveCloudCfg();
+  if(!cloudReady()){ cloudSetStatus('Renseigne l\'URL ET le code'); return; }
+  cloudSetStatus('Connexion…');
+  const had=await cloudPull();
+  if(!had) await cloudPushNow();
+  cloudSubscribe(); renderSettings(); }
+function cloudDisconnect(){ cloud.on=false; saveCloudCfg(); try{ if(cloudES) cloudES.close(); }catch(e){} cloudES=null; renderSettings(); }
+function cloudGenCode(){ const c='coach-'+Math.random().toString(36).slice(2,8)+Math.random().toString(36).slice(2,6); const el=document.getElementById('cloudCode'); if(el) el.value=c; }
+async function cloudSyncNow(){ if(!cloudReady()){ cloudSetStatus('Active d\'abord la synchro'); return; } cloudSetStatus('Synchro…'); const had=await cloudPull(); if(!had) await cloudPushNow(); }
+function cloudCard(){
+  const inStyle='width:100%;border:1.5px solid var(--line);border-radius:11px;padding:11px;font-size:14px;font-family:inherit;margin-bottom:8px;';
+  return '<div class="set-card"><div class="set-label">☁️ Synchronisation multi-appareils</div>'+
+    '<p class="hint" style="margin:0 0 10px">Saisis la <b>même URL</b> et le <b>même code</b> sur chaque appareil (téléphone + ordinateur) pour synchroniser en temps réel. Active d\'abord la synchro sur l\'appareil le plus à jour.</p>'+
+    '<input type="text" id="cloudUrl" placeholder="URL Firebase (https://...firebasedatabase.app)" value="'+escHtml(cloud.url||'')+'" style="'+inStyle+'">'+
+    '<div style="display:flex;gap:8px;margin-bottom:8px"><input type="text" id="cloudCode" placeholder="Code de synchro (secret)" value="'+escHtml(cloud.code||'')+'" style="flex:1;border:1.5px solid var(--line);border-radius:11px;padding:11px;font-size:14px;font-family:inherit"><button class="set-btn" style="width:auto;margin-top:0;padding:0 14px" onclick="cloudGenCode()" title="Générer un code">🎲</button></div>'+
+    '<div style="display:flex;gap:8px"><button class="set-btn" style="margin-top:0;flex:1;background:var(--accent);color:#fff;border-color:var(--accent)" onclick="cloudConnect()">'+(cloudReady()?'🔄 Reconnecter':'Activer la synchro')+'</button>'+
+    (cloudReady()?'<button class="set-btn" style="margin-top:0;width:auto" onclick="cloudSyncNow()" title="Synchroniser maintenant">↻</button><button class="set-btn" style="margin-top:0;width:auto" onclick="cloudDisconnect()">Off</button>':'')+'</div>'+
+    '<p class="hint" id="cloudStatus" style="margin-top:8px">'+escHtml(cloudReady()?(cloudStatus||'Synchro active ✓'):'Désactivée')+'</p>'+
+    '</div>';
+}
 
 function countDate(dateStr){
   const day=WEEK[wkIdx(parseYmd(dateStr))]; let total=0,ok=0;
@@ -813,6 +872,7 @@ function renderSettings(){
   let html='<h2 class="w-title">Réglages</h2>';
   html+='<div class="set-card"><div class="set-label">⏱ Durée de repos par défaut</div><div class="seg2">'+[30,60,90].map(s=>'<button class="'+(settings.rest===s?'on':'')+'" onclick="setRest('+s+')">'+s+' s</button>').join('')+'</div></div>';
   html+='<div class="set-card"><div class="set-label">🎯 Objectif de poids</div><div class="goalrow2"><input type="number" id="goalInput2" inputmode="decimal" step="0.1" placeholder="kg" value="'+(settings.goal||'')+'"><button onclick="setGoal2()">Enregistrer</button></div></div>';
+  html+=cloudCard();
   html+='<div class="set-card"><div class="set-label">💾 Sauvegarde</div><p class="hint">Copie/télécharge tes données pour ne rien perdre si l\'appli est réinitialisée.</p><button class="set-btn" id="expBtn" onclick="exportData()">Copier / télécharger mes données</button><button class="set-btn" onclick="openImport()" style="margin-top:8px">📥 Restaurer une sauvegarde</button></div>';
   html+='<div class="set-card"><div class="set-label">🗑️ Réinitialiser</div><p class="hint">Efface toute ta progression, tes pesées, photos et réglages.</p><button class="set-btn danger" id="resetBtn" onclick="resetAll()">Tout effacer</button></div>';
   b.innerHTML=html;
@@ -932,7 +992,7 @@ function beep(){ try{ const AC=window.AudioContext||window.webkitAudioContext; i
 
 
 
-(async function init(){ await loadAll(); selectedDate=new Date(); setView('prog'); })();
+(async function init(){ loadCloudCfg(); await loadAll(); selectedDate=new Date(); setView('prog'); if(cloudReady()){ await cloudPull(); cloudSubscribe(); } })();
 
 </script>
 </body>
